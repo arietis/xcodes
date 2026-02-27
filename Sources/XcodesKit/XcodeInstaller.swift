@@ -760,31 +760,76 @@ public final class XcodeInstaller {
         struct ReleasedVersion {
             let version: Version
             let releaseDate: Date?
+            let architectures: Set<XcodeDistributionArchitecture>?
         }
 
-        var allXcodeVersions = xcodes.map { ReleasedVersion(version: $0.version, releaseDate: $0.releaseDate) }
+        var allXcodeVersions = xcodes.map { xcode in
+            ReleasedVersion(
+                version: xcode.version,
+                releaseDate: xcode.releaseDate,
+                architectures: Self.architecturesForListedXcode(xcode,
+                                                                architecturesByDownloadPath: self.xcodeList.xcodeArchitecturesByDownloadPath)
+            )
+        }
         for installedXcode in installedXcodes {
             // If an installed version isn't listed online, add the installed version
             if !allXcodeVersions.contains(where: { releasedVersion in
                 releasedVersion.version.isEquivalent(to: installedXcode.version)
             }) {
-                allXcodeVersions.append(ReleasedVersion(version: installedXcode.version, releaseDate: nil))
+                allXcodeVersions.append(ReleasedVersion(version: installedXcode.version, releaseDate: nil, architectures: nil))
             }
             // If an installed version is the same as one that's listed online which doesn't have build metadata, replace it with the installed version with build metadata
             else if let index = allXcodeVersions.firstIndex(where: { releasedVersion in
                 releasedVersion.version.isEquivalent(to: installedXcode.version) &&
                 releasedVersion.version.buildMetadataIdentifiers.isEmpty
             }) {
-                allXcodeVersions[index] = ReleasedVersion(version: installedXcode.version, releaseDate: nil)
+                let existingArchitectures = allXcodeVersions[index].architectures
+                allXcodeVersions[index] = ReleasedVersion(version: installedXcode.version,
+                                                         releaseDate: nil,
+                                                         architectures: existingArchitectures)
             }
         }
 
-        return Current.shell.xcodeSelectPrintPath()
-            .done { output in
-                let selectedInstalledXcodeVersion = installedXcodes.first { output.out.hasPrefix($0.path.string) }.map { $0.version }
+        let equivalentVersionsWithMultipleArchitectureVariants = allXcodeVersions.reduce(into: [Version]()) { equivalentVersions, releasedVersion in
+            guard releasedVersion.architectures != nil else { return }
+
+            let architectureVariantCount = allXcodeVersions.filter {
+                $0.architectures != nil && $0.version.isEquivalent(to: releasedVersion.version)
+            }.count
+            guard architectureVariantCount > 1 else { return }
+
+            guard !equivalentVersions.contains(where: { $0.isEquivalent(to: releasedVersion.version) }) else { return }
+            equivalentVersions.append(releasedVersion.version)
+        }
+
+        let installedXcodesRequiringArchitectureDetection = installedXcodes.filter { installedXcode in
+            equivalentVersionsWithMultipleArchitectureVariants.contains { $0.isEquivalent(to: installedXcode.version) }
+        }
+
+        let installedArchitecturesByPathPromise: Promise<[String: Set<XcodeDistributionArchitecture>]> = installedXcodesRequiringArchitectureDetection.isEmpty
+            ? Promise.value([:])
+            : detectInstalledArchitecturesByPath(installedXcodesRequiringArchitectureDetection)
+
+        return when(fulfilled: Current.shell.xcodeSelectPrintPath(), installedArchitecturesByPathPromise)
+            .done { output, installedArchitecturesByPath in
+                let selectedInstalledXcode = installedXcodes.first { output.out.hasPrefix($0.path.string) }
+                let architectureVariantCountForEquivalentVersion: (Version) -> Int = { version in
+                    allXcodeVersions.filter {
+                        $0.architectures != nil && $0.version.isEquivalent(to: version)
+                    }.count
+                }
 
                 allXcodeVersions
                     .sorted { first, second -> Bool in
+                        if first.version == second.version {
+                            let firstRank = Self.architectureVariantSortRank(for: first.architectures)
+                            let secondRank = Self.architectureVariantSortRank(for: second.architectures)
+                            if firstRank != secondRank {
+                                return firstRank < secondRank
+                            }
+                            return (Self.architectureVariantLabel(for: first.architectures) ?? "") < (Self.architectureVariantLabel(for: second.architectures) ?? "")
+                        }
+
                         // Sort prereleases by release date, otherwise sort by version
                         if first.version.isPrerelease, second.version.isPrerelease, let firstDate = first.releaseDate, let secondDate = second.releaseDate {
                             return firstDate < secondDate
@@ -793,8 +838,39 @@ public final class XcodeInstaller {
                     }
                     .forEach { releasedVersion in
                         var output = releasedVersion.version.appleDescriptionWithBuildIdentifier
-                        if installedXcodes.contains(where: { releasedVersion.version.isEquivalent(to: $0.version) }) {
-                            if releasedVersion.version == selectedInstalledXcodeVersion {
+                        if let architectureVariant = Self.architectureVariantLabel(for: releasedVersion.architectures) {
+                            output += " [\(architectureVariant)]"
+                        }
+
+                        let isInstalled = installedXcodes.contains { installedXcode in
+                            guard releasedVersion.version.isEquivalent(to: installedXcode.version) else {
+                                return false
+                            }
+                            return Self.isInstalledArchitectureMatch(
+                                releasedArchitectures: releasedVersion.architectures,
+                                installedXcode: installedXcode,
+                                installedArchitecturesByPath: installedArchitecturesByPath,
+                                equivalentArchitectureVariantCount: architectureVariantCountForEquivalentVersion(releasedVersion.version)
+                            )
+                        }
+
+                        let isSelected: Bool = {
+                            guard let selectedInstalledXcode else {
+                                return false
+                            }
+                            guard releasedVersion.version.isEquivalent(to: selectedInstalledXcode.version) else {
+                                return false
+                            }
+                            return Self.isInstalledArchitectureMatch(
+                                releasedArchitectures: releasedVersion.architectures,
+                                installedXcode: selectedInstalledXcode,
+                                installedArchitecturesByPath: installedArchitecturesByPath,
+                                equivalentArchitectureVariantCount: architectureVariantCountForEquivalentVersion(releasedVersion.version)
+                            )
+                        }()
+
+                        if isInstalled {
+                            if isSelected {
                                 output += " (\("Installed".blue), \("Selected".green))"
                             }
                             else {
@@ -804,6 +880,97 @@ public final class XcodeInstaller {
                         Current.logging.log(output)
                     }
             }
+    }
+
+    private func detectInstalledArchitecturesByPath(_ installedXcodes: [InstalledXcode]) -> Promise<[String: Set<XcodeDistributionArchitecture>]> {
+        let probes = installedXcodes.map { installedXcode in
+            Current.shell.archs(installedXcode.path.url.appendingPathComponent("Contents/MacOS/Xcode"))
+                .map { output -> (String, Set<XcodeDistributionArchitecture>?) in
+                    let rawOutput = [output.out, output.err].joined(separator: "\n")
+                    return (installedXcode.path.string, Self.detectArchitecturesFromArchsOutput(rawOutput))
+                }
+                .recover { _ in
+                    Promise.value((installedXcode.path.string, nil))
+                }
+        }
+
+        return when(fulfilled: probes)
+            .map { results in
+                var installedArchitecturesByPath = [String: Set<XcodeDistributionArchitecture>]()
+                for (path, architectures) in results {
+                    if let architectures {
+                        installedArchitecturesByPath[path] = architectures
+                    }
+                }
+                return installedArchitecturesByPath
+            }
+    }
+
+    static func architecturesForListedXcode(_ xcode: Xcode,
+                                            architecturesByDownloadPath: [String: Set<XcodeDistributionArchitecture>]) -> Set<XcodeDistributionArchitecture>? {
+        architecturesByDownloadPath[xcode.downloadPath]
+    }
+
+    static func detectArchitecturesFromArchsOutput(_ output: String) -> Set<XcodeDistributionArchitecture>? {
+        let tokens = output.lowercased().split { character in
+            !(character.isLetter || character.isNumber || character == "_")
+        }
+
+        var architectures = Set<XcodeDistributionArchitecture>()
+        for token in tokens {
+            switch token {
+            case "arm64", "arm64e":
+                architectures.insert(.arm64)
+            case "x86_64":
+                architectures.insert(.x86_64)
+            default:
+                continue
+            }
+        }
+
+        return architectures.isEmpty ? nil : architectures
+    }
+
+    static func isInstalledArchitectureMatch(releasedArchitectures: Set<XcodeDistributionArchitecture>?,
+                                             installedXcode: InstalledXcode,
+                                             installedArchitecturesByPath: [String: Set<XcodeDistributionArchitecture>],
+                                             equivalentArchitectureVariantCount: Int) -> Bool {
+        guard let releasedArchitectures else {
+            return true
+        }
+
+        if let installedArchitectures = installedArchitecturesByPath[installedXcode.path.string] {
+            return installedArchitectures == releasedArchitectures
+        }
+
+        return equivalentArchitectureVariantCount <= 1
+    }
+
+    static func architectureVariantLabel(for architectures: Set<XcodeDistributionArchitecture>?) -> String? {
+        guard let architectures else { return nil }
+
+        if architectures == [.arm64] {
+            return "apple-silicon"
+        }
+        if architectures == [.arm64, .x86_64] {
+            return "universal"
+        }
+        return architectures.map(\.rawValue).sorted().joined(separator: "+")
+    }
+
+    static func architectureVariantSortRank(for architectures: Set<XcodeDistributionArchitecture>?) -> Int {
+        guard let architectures else { return 4 }
+
+        if architectures == [.arm64] {
+            return 0
+        }
+        if architectures == [.arm64, .x86_64] {
+            return 1
+        }
+        if architectures == [.x86_64] {
+            return 2
+        }
+        return 3
     }
 
     public func printInstalledXcodes(directory: Path) -> Promise<Void> {

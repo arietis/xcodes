@@ -1442,6 +1442,27 @@ final class XcodesKitTests: XCTestCase {
         XCTAssertTrue(xcodesList.shouldUpdateBeforeListingVersions)
     }
 
+    func test_XcodeList_ShouldUpdate_WhenLegacyCacheContainsEquivalentVersionVariants() {
+        let version = Version("16.0.0+16A100")!
+        let appleSilicon = Xcode(version: version,
+                                 url: URL(string: "https://example.com/Xcode-16-arm64.xip")!,
+                                 filename: "Xcode-16-arm64.xip",
+                                 releaseDate: nil)
+        let universal = Xcode(version: version,
+                              url: URL(string: "https://example.com/Xcode-16-universal.xip")!,
+                              filename: "Xcode-16-universal.xip",
+                              releaseDate: nil)
+
+        Current.files.contentsAtPath = { _ in
+            try! JSONEncoder().encode([appleSilicon, universal])
+        }
+        Current.files.attributesOfItemAtPath = { _ in [.modificationDate: Date(timeIntervalSinceNow: -3600)] }
+
+        let xcodesList = XcodeList()
+
+        XCTAssertTrue(xcodesList.shouldUpdateBeforeListingVersions)
+    }
+
     func test_XcodeList_LoadsCacheEvenIfAttributesFailToLoad() {
         Current.files.contentsAtPath = { _ in try! JSONEncoder().encode([Self.mockXcode]) }
         Current.files.attributesOfItemAtPath = { _ in throw NSError(domain: "com.robotsandpencils.xcodes", code: 0) }
@@ -1449,6 +1470,106 @@ final class XcodesKitTests: XCTestCase {
         let xcodesList = XcodeList()
 
         XCTAssert(xcodesList.availableXcodes == [Self.mockXcode])
+    }
+
+    func test_PrintAvailableXcodes_IncludesArchitectureLabelsAndSortsAppleSiliconBeforeUniversal() {
+        var log = ""
+        XcodesKit.Current.logging.log = { log.append($0 + "\n") }
+
+        XcodesKit.Current.network.dataTask = { request in
+            let data = """
+            [
+              {
+                "name": "Xcode 16.0",
+                "version": {
+                  "number": "16.0",
+                  "build": "16A100",
+                  "release": { "release": true }
+                },
+                "date": { "year": 2024, "month": 9, "day": 16 },
+                "requires": "macOS 14.5",
+                "links": {
+                  "download": {
+                    "url": "https://example.com/Xcode-16-universal.xip",
+                    "architectures": ["x86_64", "arm64"]
+                  }
+                }
+              },
+              {
+                "name": "Xcode 16.0",
+                "version": {
+                  "number": "16.0",
+                  "build": "16A100",
+                  "release": { "release": true }
+                },
+                "date": { "year": 2024, "month": 9, "day": 16 },
+                "requires": "macOS 14.5",
+                "links": {
+                  "download": {
+                    "url": "https://example.com/Xcode-16-arm64.xip",
+                    "architectures": ["arm64"]
+                  }
+                }
+              }
+            ]
+            """.data(using: .utf8)!
+
+            return Promise.value((
+                data: data,
+                response: HTTPURLResponse(url: request.pmkRequest.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            ))
+        }
+        XcodesKit.Current.shell.xcodeSelectPrintPath = {
+            Promise.value((status: 0, out: "/Applications/Xcode-16.0.0.app/Contents/Developer", err: ""))
+        }
+        XcodesKit.Current.shell.archs = { _ in
+            Promise.value((status: 0, out: "arm64", err: ""))
+        }
+
+        let installedXcodes = [
+            InstalledXcode(path: Path("/Applications/Xcode-16.0.0.app")!, version: Version("16.0.0+16A100")!)
+        ]
+
+        let expectation = self.expectation(description: "Printed available Xcodes")
+
+        xcodeList.update(dataSource: .xcodeReleases)
+            .then { xcodes in
+                self.xcodeInstaller.printAvailableXcodes(xcodes, installed: installedXcodes)
+            }
+            .done {
+                expectation.fulfill()
+            }
+            .catch { error in
+                XCTFail(error.localizedDescription)
+                expectation.fulfill()
+            }
+
+        waitForExpectations(timeout: 1.0)
+
+        XCTAssertTrue(log.contains("[apple-silicon]"))
+        XCTAssertTrue(log.contains("[universal]"))
+
+        guard
+            let appleRange = log.range(of: "[apple-silicon]"),
+            let universalRange = log.range(of: "[universal]")
+        else {
+            return XCTFail("Missing architecture labels in output: \(log)")
+        }
+
+        XCTAssertLessThan(
+            log.distance(from: log.startIndex, to: appleRange.lowerBound),
+            log.distance(from: log.startIndex, to: universalRange.lowerBound)
+        )
+
+        let lines = log.split(separator: "\n").map(String.init)
+        let appleLine = lines.first(where: { $0.contains("[apple-silicon]") })
+        let universalLine = lines.first(where: { $0.contains("[universal]") })
+
+        XCTAssertNotNil(appleLine)
+        XCTAssertNotNil(universalLine)
+        XCTAssertTrue(appleLine?.contains("(Installed, Selected)") == true)
+        XCTAssertFalse(universalLine?.contains("(Installed") == true)
+        XCTAssertFalse(universalLine?.contains("(Selected") == true)
     }
 
     func test_FastlaneCookieParser_ShouldParseCookies() throws {

@@ -183,4 +183,20 @@ final class XcodeArchitectureSelectionTests: XCTestCase {
             )
         )
     }
+
+    func test_detectArchitecturesFromArchsOutput_parsesUniversalOutput() {
+        let output = "Architectures in the fat file: Xcode are: x86_64 arm64"
+
+        let architectures = XcodeInstaller.detectArchitecturesFromArchsOutput(output)
+
+        XCTAssertEqual(architectures, [.arm64, .x86_64])
+    }
+
+    func test_detectArchitecturesFromArchsOutput_parsesAppleSiliconOutput() {
+        let output = "arm64\n"
+
+        let architectures = XcodeInstaller.detectArchitecturesFromArchsOutput(output)
+
+        XCTAssertEqual(architectures, [.arm64])
+    }
 }
