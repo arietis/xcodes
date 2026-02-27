@@ -13,9 +13,12 @@ public final class XcodeList {
 
     public private(set) var availableXcodes: [Xcode] = []
     public private(set) var lastUpdated: Date?
+    private var loadedLegacyCacheWithoutArchitectures = false
 
     public var shouldUpdateBeforeListingVersions: Bool {
-        return availableXcodes.isEmpty || (cacheAge ?? 0) > Self.maxCacheAge
+        return availableXcodes.isEmpty ||
+            (cacheAge ?? 0) > Self.maxCacheAge ||
+            (loadedLegacyCacheWithoutArchitectures && Self.containsEquivalentVersionVariants(availableXcodes))
     }
 
     private(set) var xcodeArchitecturesByDownloadPath = [String: Set<XcodeDistributionArchitecture>]()
@@ -39,6 +42,7 @@ public final class XcodeList {
                     self.availableXcodes = xcodes
                     self.lastUpdated = Date()
                     self.xcodeArchitecturesByDownloadPath = [:]
+                    self.loadedLegacyCacheWithoutArchitectures = false
                     try? self.cacheAvailableXcodes(xcodes)
                     return xcodes
                 }
@@ -47,6 +51,7 @@ public final class XcodeList {
                 .map { xcodes in
                     self.availableXcodes = xcodes
                     self.lastUpdated = Date()
+                    self.loadedLegacyCacheWithoutArchitectures = false
                     try? self.cacheAvailableXcodes(xcodes)
                     return xcodes
                 }
@@ -57,25 +62,53 @@ public final class XcodeList {
 extension XcodeList {
     private static let maxCacheAge = TimeInterval(86400) // 24 hours
 
+    private struct CachedAvailableXcodes: Codable {
+        let xcodes: [Xcode]
+        let architecturesByDownloadPath: [String: Set<XcodeDistributionArchitecture>]
+    }
+
     private var cacheAge: TimeInterval? {
         guard let lastUpdated = lastUpdated else { return nil }
         return -lastUpdated.timeIntervalSinceNow
     }
 
+    private static func containsEquivalentVersionVariants(_ xcodes: [Xcode]) -> Bool {
+        for (index, xcode) in xcodes.enumerated() {
+            if xcodes.dropFirst(index + 1).contains(where: { $0.version.isEquivalent(to: xcode.version) }) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func loadCachedAvailableXcodes() throws {
         guard let data = Current.files.contents(atPath: Path.cacheFile.string) else { return }
-        let xcodes = try JSONDecoder().decode([Xcode].self, from: data)
 
         let attributes = try? Current.files.attributesOfItem(atPath: Path.cacheFile.string)
         let lastUpdated = attributes?[.modificationDate] as? Date
 
+        if let cached = try? JSONDecoder().decode(CachedAvailableXcodes.self, from: data) {
+            self.availableXcodes = cached.xcodes
+            self.lastUpdated = lastUpdated
+            self.xcodeArchitecturesByDownloadPath = cached.architecturesByDownloadPath
+            self.loadedLegacyCacheWithoutArchitectures = false
+            return
+        }
+
+        let xcodes = try JSONDecoder().decode([Xcode].self, from: data)
+
         self.availableXcodes = xcodes
         self.lastUpdated = lastUpdated
         self.xcodeArchitecturesByDownloadPath = [:]
+        self.loadedLegacyCacheWithoutArchitectures = true
     }
 
     private func cacheAvailableXcodes(_ xcodes: [Xcode]) throws {
-        let data = try JSONEncoder().encode(xcodes)
+        let cached = CachedAvailableXcodes(
+            xcodes: xcodes,
+            architecturesByDownloadPath: xcodeArchitecturesByDownloadPath
+        )
+        let data = try JSONEncoder().encode(cached)
         try FileManager.default.createDirectory(at: Path.cacheFile.url.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true)
         try Current.files.write(data, to: Path.cacheFile.url)
